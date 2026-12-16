@@ -17,12 +17,21 @@ import java.util.concurrent.Future;
 public final class ParallelPackEngine {
     private final PartitionWorker.Checkpoint checkpoint;
     private final MoveOperation moveOperation;
+    private final int bufferBytes;
 
     public ParallelPackEngine() { this(null, null); }
 
     ParallelPackEngine(PartitionWorker.Checkpoint checkpoint, MoveOperation moveOperation) {
+        this(checkpoint, moveOperation, 1024 * 1024);
+    }
+
+    public ParallelPackEngine(int bufferBytes) { this(null, null, bufferBytes); }
+
+    private ParallelPackEngine(PartitionWorker.Checkpoint checkpoint, MoveOperation moveOperation, int bufferBytes) {
+        if (bufferBytes < 4096 || bufferBytes > 16 * 1024 * 1024) throw new IllegalArgumentException("Buffer PACK: 4 KB..16 MB");
         this.checkpoint = checkpoint;
         this.moveOperation = moveOperation;
+        this.bufferBytes = bufferBytes;
     }
 
     public PackResult pack(Path source, int threads) throws IOException, InterruptedException {
@@ -33,7 +42,7 @@ public final class ParallelPackEngine {
 
     /** Compacts source to output; output may not be the source itself. */
     public PackResult pack(Path source, Path output, int threads) throws IOException, InterruptedException {
-        if (threads != 2 && threads != 4 && threads != 8) throw new IllegalArgumentException("Threads must be 2, 4, or 8");
+        if (threads < 1 || threads > 256) throw new IllegalArgumentException("Threads must be between 1 and 256");
         Path input = source.toAbsolutePath().normalize();
         Path destination = output.toAbsolutePath().normalize();
         if (!Files.isRegularFile(input) || !Files.isReadable(input)) throw new IOException("Input must be a readable regular file: " + input);
@@ -49,17 +58,23 @@ public final class ParallelPackEngine {
         List<Path> blocks = new ArrayList<>();
         List<Future<PartitionWorker.Statistics>> futures = new ArrayList<>();
         boolean interruptionObserved = false;
+        java.util.Map<String, Double> timings = new java.util.LinkedHashMap<>();
+        long stageStarted = System.nanoTime();
         try {
             // El servidor invoca PACK desde el consumidor unico de la cola, por lo
             // que las mutaciones ya estan serializadas. El snapshot se publica
             // solo si su tamano coincide con el del origen.
             Files.copy(input, snapshot, StandardCopyOption.REPLACE_EXISTING);
             if (Files.size(snapshot) != originalSize) throw new IOException("Source changed while taking PACK snapshot");
+            timings.put("snapshot", (System.nanoTime() - stageStarted) / 1_000_000.0);
+            stageStarted = System.nanoTime();
             List<DataPartition> partitions = DataPartitioner.partition(snapshot, threads);
+            timings.put("partition", (System.nanoTime() - stageStarted) / 1_000_000.0);
+            stageStarted = System.nanoTime();
             for (int i = 0; i < partitions.size(); i++) {
                 Path block = workspace.resolve("partition-" + i + ".tmp");
                 blocks.add(block);
-                futures.add(executor.submit(new PartitionWorker(snapshot, block, partitions.get(i), checkpoint)));
+                futures.add(executor.submit(new PartitionWorker(snapshot, block, partitions.get(i), checkpoint, bufferBytes)));
             }
             long read = 0, kept = 0, discarded = 0;
             try {
@@ -74,10 +89,15 @@ public final class ParallelPackEngine {
                 throw new IOException("PACK worker failed", cause);
             }
             if (read != kept + discarded) throw new IOException("Worker statistics are inconsistent");
+            timings.put("workers", (System.nanoTime() - stageStarted) / 1_000_000.0);
+            stageStarted = System.nanoTime();
             BlockMerger.MergeStatistics merged = new BlockMerger().merge(blocks, staged);
             if (merged.getRecords() != kept) throw new IOException("Merged output record count mismatch");
             long compactedSize = Files.size(staged);
             if (compactedSize != merged.getSize()) throw new IOException("Merged output size mismatch");
+            try (java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(staged, java.nio.file.StandardOpenOption.WRITE)) { channel.force(true); }
+            timings.put("mergeAndValidate", (System.nanoTime() - stageStarted) / 1_000_000.0);
+            stageStarted = System.nanoTime();
             try {
                 move(staged, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } catch (AtomicMoveNotSupportedException e) {
@@ -93,8 +113,9 @@ public final class ParallelPackEngine {
                     throw fallbackFailure;
                 }
             }
+            timings.put("publish", (System.nanoTime() - stageStarted) / 1_000_000.0);
             return new PackResult(read, kept, discarded, originalSize, compactedSize,
-                    (System.nanoTime() - started) / 1_000_000L, threads, input, destination);
+                    (System.nanoTime() - started) / 1_000_000L, threads, input, destination, timings);
         } catch (InterruptedException e) {
             interruptionObserved = true;
             for (Future<?> future : futures) future.cancel(true);

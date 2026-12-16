@@ -22,13 +22,15 @@ public final class BlockMerger {
                     }
                 }
             }
-            try (java.io.RandomAccessFile check = new java.io.RandomAccessFile(destination.toFile(), "r")) {
+            long length = Files.size(destination);
+            try (java.io.DataInputStream check = new java.io.DataInputStream(new java.io.BufferedInputStream(Files.newInputStream(destination), 1024 * 1024))) {
                 long offset = 0;
-                while (offset < check.length()) {
-                    if (check.length() - offset < 5) throw new IOException("Invalid merged file header");
-                    check.seek(offset);
+                while (offset < length) {
+                    if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("PACK merge cancelled");
+                    if (length - offset < 5) throw new IOException("Invalid merged file header");
                     int flag = check.readUnsignedByte(); int size = check.readInt();
-                    if (flag != 0 || size < 0 || size > check.length() - offset - 5) throw new IOException("Invalid compacted record");
+                    if (flag != 0 || size < 0 || size > length - offset - 5) throw new IOException("Invalid compacted record");
+                    check.skipNBytes(size);
                     offset += 5L + size; records++;
                 }
             }

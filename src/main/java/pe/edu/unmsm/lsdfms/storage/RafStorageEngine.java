@@ -14,9 +14,7 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.util.HashSet;
 import java.util.Objects;
-import java.util.Set;
 
 /**
  * Implementación del Motor de Almacenamiento basada en RandomAccessFile.
@@ -38,9 +36,11 @@ public class RafStorageEngine implements MutableStorageEngine {
     private final File metadataFile;
     private final MetadataRepository metadataRepository;
     private RandomAccessFile raf;
-    private final Set<Long> recordOffsets = new HashSet<>();
+    private final RecordBoundaryIndex recordOffsets;
     private final ThreadLocal<Metadata> metadataView = new ThreadLocal<>();
     private Metadata metadata;
+    private final MutationJournal journal;
+    private final StorageLease lease;
 
     public RafStorageEngine(File dataFile, File metadataFile) throws IOException {
         this.dataFile = Objects.requireNonNull(dataFile, "dataFile no puede ser null");
@@ -50,16 +50,24 @@ public class RafStorageEngine implements MutableStorageEngine {
             throw new IOException("No se pudo crear el directorio de datos: " + parent);
         }
         this.metadataRepository = new MetadataRepository(metadataFile);
+        this.lease = new StorageLease(dataFile.toPath().toAbsolutePath().normalize());
+        this.journal = new MutationJournal(dataFile.toPath().toAbsolutePath().normalize());
+        try {
+        boolean recovered = journal.recover();
         this.metadata = metadataRepository.load();
+        if (recovered) metadata.setIndexSynced(false);
         String previousDataFile = metadata.getActiveDataFile();
         this.metadata.setActiveDataFile(dataFile.getPath());
         this.raf = new RandomAccessFile(dataFile, "rw");
+        this.recordOffsets = new RecordBoundaryIndex(parent.toPath());
         try {
             rebuildRecordBoundaries(previousDataFile);
         } catch (IOException | RuntimeException e) {
             raf.close();
+            recordOffsets.close();
             throw e;
         }
+        } catch (IOException | RuntimeException e) { lease.close(); throw e; }
     }
 
     @Override
@@ -68,21 +76,28 @@ public class RafStorageEngine implements MutableStorageEngine {
         byte[] payload = serialize(record);
         long offset = raf.length();
         Metadata before = metadata.snapshot();
+        boolean added = false;
+        journal.prepare(offset, -1);
         try {
             raf.seek(offset);
             raf.writeByte(0x00);
             raf.writeInt(payload.length);
             raf.write(payload);
             recordOffsets.add(offset);
+            added = true;
+            raf.getFD().sync();
             metadata.recordInserted(raf.getFilePointer());
             metadataRepository.save(metadata);
+            journal.commit();
             return offset;
         } catch (IOException | RuntimeException failure) {
-            recordOffsets.remove(offset);
             metadata.restore(before);
             try {
+                if (added) recordOffsets.remove(offset);
                 raf.setLength(offset);
                 raf.seek(offset);
+                raf.getFD().sync();
+                journal.commit();
             } catch (IOException rollbackFailure) {
                 failure.addSuppressed(rollbackFailure);
             }
@@ -101,7 +116,7 @@ public class RafStorageEngine implements MutableStorageEngine {
             throw new IOException("Bandera de borrado no válida en offset " + offset);
         }
         int recordLength = raf.readInt();
-        if (recordLength < 0 || recordLength > raf.length() - raf.getFilePointer()) {
+        if (recordLength < 26 || recordLength > 327701 || recordLength > raf.length() - raf.getFilePointer()) {
             throw new IOException("Longitud de registro no válida en offset " + offset);
         }
         byte[] payload = new byte[recordLength];
@@ -124,20 +139,62 @@ public class RafStorageEngine implements MutableStorageEngine {
         }
         // Sobrescribe solo el byte de estado; el cuerpo y el tamaño no se modifican.
         Metadata before = metadata.snapshot();
+        journal.prepare(raf.length(), offset);
         try {
             raf.seek(offset);
             raf.writeByte(0x01);
+            raf.getFD().sync();
             metadata.recordDeleted();
             metadataRepository.save(metadata);
+            journal.commit();
             return true;
         } catch (IOException | RuntimeException failure) {
             metadata.restore(before);
             try {
                 raf.seek(offset);
                 raf.writeByte(0x00);
+                raf.getFD().sync();
+                journal.commit();
             } catch (IOException rollbackFailure) {
                 failure.addSuppressed(rollbackFailure);
             }
+            throw failure;
+        }
+    }
+
+    @Override
+    public synchronized long update(long offset, InsurancePolicy record) throws IOException {
+        byte[] payload = serialize(Objects.requireNonNull(record, "record"));
+        if (readAt(offset).isDeleted()) throw new IOException("No se puede actualizar un registro eliminado");
+        long end = raf.length();
+        Metadata before = metadata.snapshot();
+        boolean added = false;
+        journal.prepare(end, offset);
+        try {
+            raf.seek(end);
+            raf.writeByte(0);
+            raf.writeInt(payload.length);
+            raf.write(payload);
+            recordOffsets.add(end);
+            added = true;
+            raf.seek(offset);
+            raf.writeByte(1);
+            raf.getFD().sync();
+            metadata.recordInserted(end + 5L + payload.length);
+            metadata.recordDeleted();
+            metadataRepository.save(metadata);
+            journal.commit();
+            return end;
+        } catch (IOException | RuntimeException failure) {
+            metadata.restore(before);
+            try {
+                if (added) recordOffsets.remove(end);
+                raf.setLength(end);
+                raf.seek(offset);
+                raf.writeByte(0);
+                raf.getFD().sync();
+                journal.commit();
+            } catch (IOException rollback) { failure.addSuppressed(rollback); }
             throw failure;
         }
     }
@@ -202,27 +259,64 @@ public class RafStorageEngine implements MutableStorageEngine {
             throw new IllegalArgumentException("El archivo compactado debe ser distinto del activo");
         }
 
+        // Validar la salida antes de tocar el archivo activo.
+        validateReplacement(replacement);
+        Path backup = Files.createTempFile(target.getParent(), ".lsdfms-backup-", ".dat");
+        Files.copy(target, backup, StandardCopyOption.REPLACE_EXISTING);
+        Metadata before = metadata.snapshot();
+        boolean published = false;
+        boolean committed = false;
+        boolean restored = false;
         raf.close();
         try {
             try {
                 Files.move(replacement, target, StandardCopyOption.ATOMIC_MOVE,
                         StandardCopyOption.REPLACE_EXISTING);
             } catch (AtomicMoveNotSupportedException e) {
-                Files.move(replacement, target, StandardCopyOption.REPLACE_EXISTING);
+                throw new IOException("PACK requiere movimiento atomico; se conserva el original", e);
             }
+            published = true;
             raf = new RandomAccessFile(dataFile, "rw");
             recordOffsets.clear();
             rebuildRecordBoundaries(metadata.getActiveDataFile());
             metadata.setLastCompactedAt(System.currentTimeMillis());
             metadata.setIndexSynced(false);
             metadataRepository.save(metadata);
+            committed = true;
         } catch (IOException | RuntimeException failure) {
             try {
+                if (raf != null) raf.close();
+                if (published) Files.move(backup, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
                 raf = new RandomAccessFile(dataFile, "rw");
+                metadata.restore(before);
+                recordOffsets.clear();
+                rebuildRecordBoundaries(metadata.getActiveDataFile());
+                restored = true;
             } catch (IOException reopenFailure) {
                 failure.addSuppressed(reopenFailure);
             }
             throw failure;
+        } finally {
+            // Si el rollback falla, el backup queda disponible para recuperacion manual.
+            try {
+                if (committed) Files.move(backup, target.resolveSibling(target.getFileName() + ".bak"), StandardCopyOption.REPLACE_EXISTING);
+                else if (!published || restored) Files.deleteIfExists(backup);
+            } catch (IOException cleanup) {
+                System.err.println("Backup de PACK conservado en " + backup);
+            }
+        }
+    }
+
+    private static void validateReplacement(Path replacement) throws IOException {
+        try (RandomAccessFile input = new RandomAccessFile(replacement.toFile(), "r")) {
+            long offset = 0, length = input.length();
+            while (offset < length) {
+                if (length - offset < 5) throw new IOException("PACK: cabecera truncada");
+                input.seek(offset);
+                int flag = input.readUnsignedByte(), size = input.readInt();
+                if (flag != 0 || size < 26 || size > 327701 || size > length - offset - 5) throw new IOException("PACK: registro invalido");
+                offset += 5L + size;
+            }
         }
     }
 
@@ -232,7 +326,7 @@ public class RafStorageEngine implements MutableStorageEngine {
             try {
                 metadataRepository.save(metadata);
             } finally {
-                raf.close();
+                try { raf.close(); } finally { try { recordOffsets.close(); } finally { lease.close(); } }
             }
         }
     }
@@ -261,7 +355,7 @@ public class RafStorageEngine implements MutableStorageEngine {
             }
             int recordLength = raf.readInt();
             long nextOffset = offset + 5L + recordLength;
-            if (recordLength < 26 || nextOffset < offset || nextOffset > fileLength) {
+            if (recordLength < 26 || recordLength > 327701 || nextOffset < offset || nextOffset > fileLength) {
                 throw new IOException("Registro truncado o longitud no válida en offset " + offset);
             }
             recordOffsets.add(offset);

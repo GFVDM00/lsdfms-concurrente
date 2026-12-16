@@ -1,6 +1,33 @@
 # LSDFMS — Large Scale Data File Management System
 > **Programación Concurrente y Paralela — Trabajo de Aplicación**  
-> *Indexación y Compactación de Datos a Gran Escala con Java Nativo (JDK 22+)*
+> *Indexación y Compactación de Datos a Gran Escala con Java Nativo (JDK 21+)*
+
+## Inicio rápido y nube
+
+```bash
+bash deploy.sh start
+```
+
+Abre **http://localhost:8080**. Docker compila el proyecto y mantiene los datos en
+un volumen persistente. El panel permite CRUD, búsqueda, PACK/INDEX, seguimiento
+de solicitudes, métricas y visualización de resultados de benchmarking.
+
+- **[Subirlo a AWS paso a paso](docs/DESPLIEGUE_NUBE.md)**: crear una VM, copiar
+  el paquete, arrancar Docker y acceder desde tu navegador mediante SSH.
+- **[Mejoras y alcance verificado](docs/MEJORAS_IMPLEMENTADAS.md)**.
+- `bash deploy.sh status` / `bash deploy.sh logs` / `bash deploy.sh stop`.
+- `bash deploy.sh backup` / `bash deploy.sh restore backups/ARCHIVO.tar.gz`.
+- `bash scripts/package.sh`: genera `build/lsdfms-cloud.tar.gz` con el código local.
+
+Sin Docker, con JDK 21 instalado:
+
+```bash
+bash scripts/build.sh
+LSDFMS_BIND=127.0.0.1 java -jar build/lsdfms.jar
+```
+
+Pruebas completas: `bash scripts/test.sh`. Verificación Docker aislada:
+`python3 scripts/docker-smoke.py` (requiere construir antes la imagen).
 
 ---
 

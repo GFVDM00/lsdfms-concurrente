@@ -44,10 +44,26 @@ public final class ParallelIndexEngineTest {
             testInterruption(root);
             testCorruptIndex(root);
             testVolume(root);
+            testExternalSort(root);
             System.out.println("All ParallelIndexEngine tests passed.");
         } finally {
             removeTree(root);
         }
+    }
+
+    private static void testExternalSort(Path root) throws Exception {
+        Path dir = Files.createDirectory(root.resolve("external-sort"));
+        Path data = writeFixture(dir, 2000, true);
+        ParallelIndexEngine large = new ParallelIndexEngine(dir, 4, 16L * 1024 * 1024);
+        large.rebuildAllIndexes(new TestStorage(data, COLUMNS));
+        java.util.Map<Path, byte[]> expected = new java.util.HashMap<>();
+        for (Path file : large.getLastResult().getOutputs()) expected.put(file, Files.readAllBytes(file));
+        // Presupuesto minimo obliga a varios niveles de fusion de runs.
+        ParallelIndexEngine small = new ParallelIndexEngine(dir, 4, 4096L);
+        small.rebuildAllIndexes(new TestStorage(data, COLUMNS));
+        for (var entry : expected.entrySet()) check(Arrays.equals(entry.getValue(), Files.readAllBytes(entry.getKey())), "sort externo identico: " + entry.getKey());
+        for (Row row : readRows(data)) if (!row.deleted) check(small.searchOffset("id", row.id) == row.offset, "offset tras fusion externa");
+        check(!hasWorkspace(dir), "sort externo limpia sus runs");
     }
 
     private static void testSearchAllColumns(Path root) throws Exception {

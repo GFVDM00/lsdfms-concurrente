@@ -2,6 +2,8 @@ package pe.edu.unmsm.lsdfms.index;
 
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.io.DataInputStream;
+import java.io.BufferedInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
@@ -43,8 +45,8 @@ final class IndexScanner {
         long read = 0;
         long active = 0;
         long deleted = 0;
-        try (RandomAccessFile file = new RandomAccessFile(source.toFile(), "r")) {
-            long length = file.length();
+        try (DataInputStream file = new DataInputStream(new BufferedInputStream(Files.newInputStream(source), 1024 * 1024))) {
+            long length = Files.size(source);
             long offset = 0;
             while (offset < length) {
                 if (Thread.currentThread().isInterrupted()) {
@@ -53,14 +55,13 @@ final class IndexScanner {
                 if (length - offset < 5) {
                     throw new IOException("Cabecera de registro truncada en offset " + offset);
                 }
-                file.seek(offset);
                 int flag = file.readUnsignedByte();
                 int recordLength = file.readInt();
                 if (flag != 0x00 && flag != 0x01) {
                     throw new IOException("Bandera de borrado no valida en offset " + offset);
                 }
                 long next = offset + 5L + recordLength;
-                if (recordLength < 26 || next < offset || next > length) {
+                if (recordLength < 26 || recordLength > 327701 || next < offset || next > length) {
                     throw new IOException("Registro truncado o longitud no valida en offset " + offset);
                 }
                 if (checkpoint != null) {
@@ -72,6 +73,7 @@ final class IndexScanner {
                     visitor.visit(offset, payload);
                     active++;
                 } else {
+                    file.skipNBytes(recordLength);
                     deleted++;
                 }
                 read++;

@@ -36,3 +36,12 @@ data/*.properties
 data/*.tmp
 data/partitions/
 data/temp/
+data/*.lock
+data/*.wal
+data/*.bak
+data/.lsdfms-*/
+.env
+backups/
+results/
+*.pem
+*.key

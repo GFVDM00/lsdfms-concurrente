@@ -1,209 +1,145 @@
 package pe.edu.unmsm.lsdfms.queue;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
-/**
- * Cola Sincronizada Concurrente (Thread-Safe Request Queue).
- * Implementada por Brandon (Módulo 2).
- *
- * Cumple con:
- *  - RF-04: Encolar y sincronizar ordenadamente peticiones de alteracion de datos.
- *  - RNF-01: Implementacion nativa en Java estandar usando ReentrantLock y Condition.
- *  - RNF-02: Exclusion mutua estricta y ausencia de race conditions (Bounded Buffer).
- */
+/** Buffer FIFO acotado. close() cierra admision y permite drenar lo aceptado. */
 public class ThreadSafeRequestQueue {
-
-    private final Object[] items;
-    private final int capacity;
-
-    private int count;
-    private int putIndex;
-    private int takeIndex;
-
-    private final ReentrantLock lock;
-    private final Condition notEmpty;
-    private final Condition notFull;
-
-    // Metricas de observabilidad para el servidor y benchmarking
-    private long totalEnqueuedCount = 0;
-    private long totalDequeuedCount = 0;
+    private final RequestCommand<?>[] items;
+    private int count, putIndex, takeIndex;
+    private boolean closed;
+    private long enqueued, dequeued, rejected, cancelled;
+    private final ReentrantLock lock = new ReentrantLock(true);
+    private final Condition notEmpty = lock.newCondition();
+    private final Condition notFull = lock.newCondition();
+    // Retiene pendientes y como maximo 1000 + capacidad solicitudes recientes.
+    private final LinkedHashMap<String, RequestCommand<?>> history = new LinkedHashMap<>();
 
     public ThreadSafeRequestQueue(int capacity) {
-        if (capacity <= 0) {
-            throw new IllegalArgumentException("La capacidad de la cola debe ser mayor a 0");
-        }
-        this.capacity = capacity;
-        this.items = new Object[capacity];
-        this.lock = new ReentrantLock(true); // Fair lock para respetar FIFO estricto
-        this.notEmpty = lock.newCondition();
-        this.notFull = lock.newCondition();
+        if (capacity <= 0) throw new IllegalArgumentException("La capacidad debe ser positiva");
+        items = new RequestCommand<?>[capacity];
     }
 
-    /**
-     * Encola una peticion de manera bloqueante.
-     * Si la cola esta llena, el hilo productor espera hasta que notFull sea senalizado.
-     */
     public void enqueue(RequestCommand<?> command) throws InterruptedException {
-        if (command == null) {
-            throw new NullPointerException("No se pueden encolar comandos nulos");
-        }
-
+        java.util.Objects.requireNonNull(command, "command");
         lock.lockInterruptibly();
         try {
-            while (count == capacity) {
-                notFull.await();
-            }
-
-            items[putIndex] = command;
-            if (++putIndex == capacity) {
-                putIndex = 0;
-            }
-            count++;
-            totalEnqueuedCount++;
-
-            notEmpty.signal();
-        } finally {
-            lock.unlock();
-        }
+            while (count == items.length && !closed) notFull.await();
+            checkOpen();
+            add(command);
+        } finally { lock.unlock(); }
     }
 
-    /**
-     * Encola una peticion con un tiempo limite de espera.
-     */
     public boolean enqueue(RequestCommand<?> command, long timeout, TimeUnit unit) throws InterruptedException {
-        if (command == null) {
-            throw new NullPointerException("No se pueden encolar comandos nulos");
-        }
-
+        java.util.Objects.requireNonNull(command, "command");
         long nanos = unit.toNanos(timeout);
-        lock.lockInterruptibly();
+        long started = System.nanoTime();
+        if (!lock.tryLock(Math.max(0, nanos), TimeUnit.NANOSECONDS)) return false;
         try {
-            while (count == capacity) {
-                if (nanos <= 0L) {
-                    return false;
-                }
+            nanos -= System.nanoTime() - started;
+            while (count == items.length && !closed) {
+                if (nanos <= 0) { rejected++; return false; }
                 nanos = notFull.awaitNanos(nanos);
             }
-
-            items[putIndex] = command;
-            if (++putIndex == capacity) {
-                putIndex = 0;
-            }
-            count++;
-            totalEnqueuedCount++;
-
-            notEmpty.signal();
+            checkOpen();
+            add(command);
             return true;
-        } finally {
-            lock.unlock();
-        }
+        } finally { lock.unlock(); }
     }
 
-    /**
-     * Desencola una peticion de manera bloqueante.
-     * Si la cola esta vacia, el hilo consumidor espera hasta que notEmpty sea senalizado.
-     */
-    @SuppressWarnings("unchecked")
+    private void checkOpen() {
+        if (closed) { rejected++; throw new RejectedExecutionException("La cola esta cerrada"); }
+    }
+
+    private void add(RequestCommand<?> command) {
+        command.markQueued();
+        items[putIndex] = command;
+        putIndex = (putIndex + 1) % items.length;
+        count++; enqueued++;
+        history.put(command.getRequestId(), command);
+        var iterator = history.values().iterator();
+        while (history.size() > items.length + 1000 && iterator.hasNext()) {
+            if (iterator.next().getFutureResponse().isDone()) iterator.remove();
+        }
+        notEmpty.signal();
+    }
+
     public RequestCommand<?> dequeue() throws InterruptedException {
         lock.lockInterruptibly();
         try {
-            while (count == 0) {
-                notEmpty.await();
-            }
-
-            RequestCommand<?> command = (RequestCommand<?>) items[takeIndex];
-            items[takeIndex] = null; // Liberar referencia para el GC
-            if (++takeIndex == capacity) {
-                takeIndex = 0;
-            }
-            count--;
-            totalDequeuedCount++;
-
-            notFull.signal();
-            return command;
-        } finally {
-            lock.unlock();
-        }
+            while (count == 0 && !closed) notEmpty.await();
+            return remove();
+        } finally { lock.unlock(); }
     }
 
-    /**
-     * Desencola con tiempo de espera maximo.
-     */
-    @SuppressWarnings("unchecked")
     public RequestCommand<?> dequeue(long timeout, TimeUnit unit) throws InterruptedException {
         long nanos = unit.toNanos(timeout);
-        lock.lockInterruptibly();
+        long started = System.nanoTime();
+        if (!lock.tryLock(Math.max(0, nanos), TimeUnit.NANOSECONDS)) return null;
         try {
-            while (count == 0) {
-                if (nanos <= 0L) {
-                    return null;
-                }
+            nanos -= System.nanoTime() - started;
+            while (count == 0 && !closed) {
+                if (nanos <= 0) return null;
                 nanos = notEmpty.awaitNanos(nanos);
             }
+            return remove();
+        } finally { lock.unlock(); }
+    }
 
-            RequestCommand<?> command = (RequestCommand<?>) items[takeIndex];
-            items[takeIndex] = null;
-            if (++takeIndex == capacity) {
-                takeIndex = 0;
+    private RequestCommand<?> remove() {
+        if (count == 0) return null;
+        RequestCommand<?> result = items[takeIndex];
+        items[takeIndex] = null;
+        takeIndex = (takeIndex + 1) % items.length;
+        count--; dequeued++;
+        notFull.signal();
+        return result;
+    }
+
+    /** Cancela solo solicitudes aun en el buffer; libera capacidad inmediatamente. */
+    public boolean cancel(String requestId) {
+        lock.lock();
+        try {
+            for (int i = 0; i < count; i++) {
+                int position = (takeIndex + i) % items.length;
+                if (!items[position].getRequestId().equals(requestId)) continue;
+                if (!items[position].cancelPending()) return false;
+                for (int j = i; j < count - 1; j++) {
+                    items[(takeIndex + j) % items.length] = items[(takeIndex + j + 1) % items.length];
+                }
+                putIndex = (putIndex - 1 + items.length) % items.length;
+                items[putIndex] = null;
+                count--; cancelled++;
+                notFull.signalAll();
+                return true;
             }
-            count--;
-            totalDequeuedCount++;
-
-            notFull.signal();
-            return command;
-        } finally {
-            lock.unlock();
-        }
+            return false;
+        } finally { lock.unlock(); }
     }
 
-    public int size() {
+    public void close() {
         lock.lock();
-        try {
-            return count;
-        } finally {
-            lock.unlock();
-        }
+        try { closed = true; notEmpty.signalAll(); notFull.signalAll(); }
+        finally { lock.unlock(); }
     }
 
-    public int capacity() {
-        return capacity;
-    }
-
-    public boolean isEmpty() {
+    public List<RequestCommand<?>> recentRequests() {
         lock.lock();
-        try {
-            return count == 0;
-        } finally {
-            lock.unlock();
-        }
+        try { return new ArrayList<>(history.values()); }
+        finally { lock.unlock(); }
     }
-
-    public boolean isFull() {
-        lock.lock();
-        try {
-            return count == capacity;
-        } finally {
-            lock.unlock();
-        }
-    }
-
-    public long getTotalEnqueuedCount() {
-        lock.lock();
-        try {
-            return totalEnqueuedCount;
-        } finally {
-            lock.unlock();
-        }
-    }
-
-    public long getTotalDequeuedCount() {
-        lock.lock();
-        try {
-            return totalDequeuedCount;
-        } finally {
-            lock.unlock();
-        }
-    }
+    public boolean isClosed() { lock.lock(); try { return closed; } finally { lock.unlock(); } }
+    public int size() { lock.lock(); try { return count; } finally { lock.unlock(); } }
+    public int capacity() { return items.length; }
+    public boolean isEmpty() { return size() == 0; }
+    public boolean isFull() { return size() == items.length; }
+    public long getTotalEnqueuedCount() { lock.lock(); try { return enqueued; } finally { lock.unlock(); } }
+    public long getTotalDequeuedCount() { lock.lock(); try { return dequeued; } finally { lock.unlock(); } }
+    public long getRejectedCount() { lock.lock(); try { return rejected; } finally { lock.unlock(); } }
+    public long getCancelledCount() { lock.lock(); try { return cancelled; } finally { lock.unlock(); } }
 }

@@ -21,13 +21,21 @@ jobs:
         java-version: '21'
         distribution: 'temurin'
 
-    - name: Compilar codigo Java nativo
-      run: |
-        mkdir -p bin data
-        find src/main/java -name "*.java" > sources.txt
-        javac -d bin -sourcepath src/main/java @sources.txt
-        rm -f sources.txt
+    - name: Pruebas de todos los modulos y recuperacion
+      run: bash scripts/test.sh
 
-    - name: Ejecutar Test de Concurrencia de la Cola (Brandon)
+    - name: Sintaxis de scripts y cliente web
       run: |
-        java -cp bin pe.edu.unmsm.lsdfms.queue.QueueConcurrencyTest
+        for script in deploy.sh scripts/*.sh; do bash -n "$script"; done
+        node --check src/main/resources/public/app.js
+
+  docker:
+    name: Docker, persistencia y restauracion
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Construir imagen
+        run: docker compose config --quiet && docker compose build
+      - name: Comprobar despliegue completo
+        run: python3 scripts/docker-smoke.py

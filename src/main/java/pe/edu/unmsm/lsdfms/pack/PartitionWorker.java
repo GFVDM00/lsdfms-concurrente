@@ -20,14 +20,19 @@ public final class PartitionWorker implements Callable<PartitionWorker.Statistic
     private final Path temporary;
     private final DataPartition partition;
     private final Checkpoint checkpoint;
+    private final int bufferBytes;
 
     public PartitionWorker(Path source, Path temporary, DataPartition partition) {
         this(source, temporary, partition, null);
     }
 
     PartitionWorker(Path source, Path temporary, DataPartition partition, Checkpoint checkpoint) {
+        this(source, temporary, partition, checkpoint, INPUT_BUFFER);
+    }
+    PartitionWorker(Path source, Path temporary, DataPartition partition, Checkpoint checkpoint, int bufferBytes) {
         this.source = source; this.temporary = temporary; this.partition = partition;
         this.checkpoint = checkpoint;
+        this.bufferBytes = bufferBytes;
     }
 
     @Override public Statistics call() throws IOException, InterruptedException {
@@ -38,9 +43,9 @@ public final class PartitionWorker implements Callable<PartitionWorker.Statistic
         if (end > Files.size(source)) throw new IOException("Partition exceeds input length");
 
         try (DataInputStream input = new DataInputStream(
-                     new BufferedInputStream(Files.newInputStream(source), INPUT_BUFFER));
+                     new BufferedInputStream(Files.newInputStream(source), bufferBytes));
              DataOutputStream output = new DataOutputStream(
-                     new BufferedOutputStream(Files.newOutputStream(temporary), OUTPUT_BUFFER))) {
+                      new BufferedOutputStream(Files.newOutputStream(temporary), bufferBytes))) {
             checkInterrupted();
             input.skipNBytes(start);
             byte[] copyBuffer = new byte[COPY_BUFFER];

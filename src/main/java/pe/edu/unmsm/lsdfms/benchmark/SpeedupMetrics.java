@@ -39,7 +39,7 @@ public final class SpeedupMetrics {
             Files.createDirectories(parent);
         }
         StringBuilder csv = new StringBuilder();
-        csv.append("operacion,registros,activos,eliminados,hilos,tiempo_ms,speedup,eficiencia\n");
+        csv.append("operacion,registros,activos,eliminados,hilos,tiempo_ms,speedup,eficiencia,muestras,promedio_ms,desviacion_ms,p95_ms,p99_ms,registros_segundo\n");
         for (BenchmarkResult result : results) {
             csv.append(result.toCsvRow()).append('\n');
         }

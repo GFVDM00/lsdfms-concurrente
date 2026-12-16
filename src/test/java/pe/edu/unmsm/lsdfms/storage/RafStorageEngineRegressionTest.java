@@ -32,9 +32,9 @@ public final class RafStorageEngineRegressionTest {
             rejectsImpossiblePayload(directory);
             System.out.println("RafStorageEngineRegressionTest: OK");
         } finally {
-            Files.deleteIfExists(dataFile.toPath());
-            Files.deleteIfExists(metadataFile.toPath());
-            Files.deleteIfExists(directory.toPath());
+            try (var paths = Files.walk(directory.toPath())) {
+                for (var path : paths.sorted(java.util.Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
+            }
         }
     }
 
