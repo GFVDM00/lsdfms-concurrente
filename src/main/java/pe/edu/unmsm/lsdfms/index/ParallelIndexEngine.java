@@ -33,6 +33,7 @@ public final class ParallelIndexEngine implements IndexEngine {
 
     private final Path defaultDirectory;
     private final int threads;
+    private final long memoryBytes;
     private final IndexScanner.Checkpoint checkpoint;
 
     private volatile Path dataFile;
@@ -52,12 +53,22 @@ public final class ParallelIndexEngine implements IndexEngine {
         this(directory, threads, null);
     }
 
+    /** Presupuesto estimado total de entradas en RAM, compartido entre workers activos. */
+    public ParallelIndexEngine(Path directory, int threads, long memoryBytes) {
+        this(directory, threads, null, memoryBytes);
+    }
+
     ParallelIndexEngine(Path directory, int threads, IndexScanner.Checkpoint checkpoint) {
-        if (threads != 0 && threads != 1 && threads != 2 && threads != 4 && threads != 8) {
-            throw new IllegalArgumentException("Threads must be 0 (one per column), 1, 2, 4, or 8");
+        this(directory, threads, checkpoint, 64L * 1024 * 1024);
+    }
+
+    private ParallelIndexEngine(Path directory, int threads, IndexScanner.Checkpoint checkpoint, long memoryBytes) {
+        if (threads < 0 || threads > 256 || memoryBytes < 1024) {
+            throw new IllegalArgumentException("Hilos INDEX: 0..256; memoria minima: 1024 bytes");
         }
         this.defaultDirectory = Objects.requireNonNull(directory, "directory").toAbsolutePath().normalize();
         this.threads = threads;
+        this.memoryBytes = memoryBytes;
         this.checkpoint = checkpoint;
         this.dataFile = defaultDirectory.resolve("policies_data.dat");
     }
@@ -66,6 +77,10 @@ public final class ParallelIndexEngine implements IndexEngine {
     public synchronized void rebuildAllIndexes(StorageEngine storage)
             throws IOException, InterruptedException {
         Objects.requireNonNull(storage, "storage no puede ser null");
+        synchronized (storage) { rebuild(storage); }
+    }
+
+    private void rebuild(StorageEngine storage) throws IOException, InterruptedException {
         long started = System.nanoTime();
         Path source = Path.of(storage.getMetadata().getActiveDataFile()).toAbsolutePath().normalize();
         this.dataFile = source;
@@ -88,7 +103,7 @@ public final class ParallelIndexEngine implements IndexEngine {
         boolean interruptionObserved = false;
         try {
             copySnapshot(source, snapshot);
-            int poolSize = threads == 0 ? columns.size() : threads;
+            int poolSize = Math.min(threads == 0 ? columns.size() : threads, columns.size());
             executor = Executors.newFixedThreadPool(poolSize, task -> {
                 Thread thread = new Thread(task, "IndexWorker-" + System.nanoTime() % 1000);
                 thread.setDaemon(true);
@@ -98,7 +113,7 @@ public final class ParallelIndexEngine implements IndexEngine {
                 Path temporary = workspace.resolve(column + ".idx.tmp");
                 temporaries.add(temporary);
                 futures.add(executor.submit(new ColumnIndexTask(snapshot, temporary,
-                        ColumnKeyExtractor.forColumn(column), checkpoint)));
+                        ColumnKeyExtractor.forColumn(column), checkpoint, memoryBytes / poolSize)));
             }
 
             List<ColumnIndexTask.Statistics> statistics = new ArrayList<>();

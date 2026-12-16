@@ -40,6 +40,10 @@ public final class BenchmarkSmokeTest {
             check(lines.size() == 5, "CSV debe tener cabecera + 4 filas");
             check(lines.get(0).startsWith("operacion,registros"),
                     "cabecera CSV inesperada: " + lines.get(0));
+            check(Files.readAllLines(root.resolve("benchmark.csv.samples.csv")).size() == 5, "muestras originales conservadas");
+            check(Files.readString(root.resolve("benchmark.csv.environment.json")).contains("datasetSha256"), "dataset identificable por hash");
+            check(Files.readString(root.resolve("benchmark.csv.json")).contains("stddevMs"), "estadisticas JSON");
+            check(Files.readString(root.resolve("benchmark.csv.svg")).contains("<svg"), "grafica generada");
             System.out.println("All BenchmarkSmokeTest tests passed.");
         } finally {
             deleteTree(root);

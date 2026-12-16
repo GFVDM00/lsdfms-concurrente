@@ -1,0 +1,13 @@
+.git
+.idea
+bin
+build
+data
+results
+backups
+.env
+*.pem
+*.key
+*.log
+*.iml
+src/test

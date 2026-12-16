@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>LSDFMS · Administración</title><link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<header><div><span class="eyebrow">ARCHIVOS A GRAN ESCALA · JAVA NATIVO</span><h1>LSDFMS <span>Concurrente</span></h1></div><span id="connection" class="badge">Conectando…</span></header>
+<main>
+  <details class="panel"><summary>Conexión y acceso</summary>
+    <form id="access-form" class="inline"><label>Token de API (si está configurado)<input id="token" type="password" autocomplete="off" placeholder="LSDFMS_API_TOKEN"></label><button>Conectar</button></form>
+    <p class="muted">Se guarda únicamente en esta pestaña. El panel utiliza el mismo servidor desde el que se abrió.</p>
+  </details>
+  <p id="notice" role="status" aria-live="polite">Cargando métricas del servidor…</p>
+  <section class="cards" aria-label="Resumen del sistema">
+    <article><span>Registros activos</span><strong id="active">—</strong><small id="records-detail">Sin datos todavía</small></article>
+    <article><span>Archivo de datos</span><strong id="data-size">—</strong><small id="disk-free">—</small></article>
+    <article><span>Solicitudes en cola</span><strong id="queue-size">—</strong><small id="requests-detail">—</small></article>
+    <article><span>Estado de índices</span><strong id="index-state">—</strong><small id="snapshot-state">—</small></article>
+  </section>
+  <section class="panel"><h2>Recursos y mantenimiento</h2>
+    <div class="resources"><label>CPU del proceso <span id="cpu-text">—</span><meter id="cpu" min="0" max="1" value="0"></meter></label><label>Heap de Java <span id="heap-text">—</span><meter id="heap" min="0" max="1" value="0"></meter></label></div>
+    <p id="configuration" class="muted">—</p>
+    <div class="actions"><button data-maintenance="index">Reconstruir INDEX</button><button data-maintenance="pack" class="secondary">Compactar PACK</button><button data-maintenance="all" class="secondary">PACK + INDEX</button></div>
+    <p class="muted">PACK conserva los registros activos y cambia sus offsets. Después, busca nuevamente los registros. INDEX habilita las búsquedas cuando los datos han cambiado.</p>
+  </section>
+  <div class="columns">
+    <section class="panel"><h2>Gestionar póliza</h2>
+      <form id="policy-form" class="form-grid">
+        <label>ID<input name="id" required type="number" min="0" max="9007199254740991" step="1"></label>
+        <label>DNI<input name="dni" required maxlength="100"></label>
+        <label class="wide">Titular<input name="titular" required maxlength="500"></label>
+        <label>Tipo de seguro<input name="tipoSeguro" required maxlength="200"></label>
+        <label>Departamento<input name="departamento" required maxlength="200"></label>
+        <label>Prima<input name="prima" required type="number" min="0" step="0.01"></label>
+        <label>Fecha de emisión<input name="fechaEmision" required type="date"></label>
+        <label class="wide">Offset para actualizar o eliminar<input name="offset" type="number" min="0" step="1" placeholder="Se obtiene al insertar o buscar"></label>
+        <div class="actions wide"><button type="submit">Insertar</button><button type="button" id="update" class="secondary">Actualizar</button><button type="button" id="delete" class="danger">Eliminar</button></div>
+      </form>
+    </section>
+    <section class="panel"><h2>Buscar por índice</h2>
+      <form id="search-form" class="form-grid"><label>Columna<select name="column"><option value="id">ID</option><option value="dni">DNI</option><option value="departamento">Departamento</option><option value="tipoSeguro">Tipo de seguro</option></select></label><label>Valor<input name="key" required></label><button class="wide">Buscar y cargar póliza</button></form>
+      <pre id="search-result">Los resultados aparecerán aquí.</pre>
+      <h3>Cómo empezar</h3><ol><li>Inserta una póliza con el formulario.</li><li>Ejecuta INDEX para actualizar los índices.</li><li>Busca por ID y modifica sus datos.</li><li>Ejecuta PACK + INDEX para recuperar espacio.</li></ol>
+    </section>
+  </div>
+  <section class="panel"><div class="section-heading"><h2>Solicitudes recientes</h2><button id="export-requests" class="secondary">Exportar JSON</button></div>
+    <p class="muted">Estado y tiempos reales. Se conservan hasta 1000 + capacidad de cola solicitudes recientes en memoria; el historial se reinicia al reiniciar el servidor.</p>
+    <div class="table-wrap"><table><thead><tr><th>Solicitud</th><th>Operación</th><th>Estado</th><th>Espera</th><th>Procesamiento</th><th>Acción</th></tr></thead><tbody id="requests"><tr><td colspan="6">Sin solicitudes.</td></tr></tbody></table></div>
+  </section>
+  <section class="panel"><h2>Benchmarking y costo de cómputo</h2>
+    <p>Carga el CSV de resumen generado por <code>BenchmarkRunner</code> para visualizar tus mediciones.</p>
+    <div class="inline"><label>Resultados CSV<input id="benchmark-file" type="file" accept=".csv,text/csv"></label><label>Tarifa de tu VM (USD/h, opcional)<input id="hourly-rate" type="number" min="0" step="0.0001" placeholder="Consultar al proveedor"></label></div>
+    <p id="benchmark-source" class="muted">Aún no se han cargado resultados. La tarifa solo calcula cómputo; no incluye disco ni transferencia.</p>
+    <div id="chart" aria-label="Speedup de las mediciones cargadas"></div>
+    <div class="table-wrap"><table><thead><tr><th>Operación</th><th>Hilos</th><th>Muestras</th><th>Mediana ms</th><th>Desv. ms</th><th>Speedup</th><th>Eficiencia</th><th>Registros/s</th><th>USD/millón</th></tr></thead><tbody id="benchmarks"><tr><td colspan="9">Carga un CSV para comenzar.</td></tr></tbody></table></div>
+  </section>
+</main>
+<footer>Actualización cada 2 segundos · Una JVM, procesamiento multihilo · <a href="/api/health">Health check</a></footer>
+</body></html>

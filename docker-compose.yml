@@ -1,0 +1,45 @@
+services:
+  app:
+    build:
+      context: .
+      args:
+        COMMIT: ${LSDFMS_COMMIT:-unknown}
+    image: lsdfms:local
+    restart: unless-stopped
+    ports:
+      - "${LSDFMS_HOST:-127.0.0.1}:${LSDFMS_HOST_PORT:-8080}:8080"
+    environment:
+      LSDFMS_BIND: 0.0.0.0
+      LSDFMS_PORT: 8080
+      LSDFMS_DATA_DIR: /app/data
+      LSDFMS_QUEUE_CAPACITY: ${LSDFMS_QUEUE_CAPACITY:-500}
+      LSDFMS_HTTP_CONCURRENCY: ${LSDFMS_HTTP_CONCURRENCY:-128}
+      LSDFMS_PACK_THREADS: ${LSDFMS_PACK_THREADS:-2}
+      LSDFMS_INDEX_THREADS: ${LSDFMS_INDEX_THREADS:-0}
+      LSDFMS_INDEX_MEMORY_MB: ${LSDFMS_INDEX_MEMORY_MB:-64}
+      LSDFMS_ENQUEUE_TIMEOUT_MS: ${LSDFMS_ENQUEUE_TIMEOUT_MS:-1000}
+      LSDFMS_RESPONSE_TIMEOUT_MS: ${LSDFMS_RESPONSE_TIMEOUT_MS:-30000}
+      LSDFMS_API_TOKEN: ${LSDFMS_API_TOKEN:-}
+      JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=65 -Djava.io.tmpdir=/work"
+    volumes:
+      - data:/app/data
+      - results:/app/results
+      - work:/work
+    cpus: ${LSDFMS_CPU_LIMIT:-2}
+    mem_limit: ${LSDFMS_MEMORY_LIMIT:-2g}
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 10m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  data:
+  results:
+  work:
