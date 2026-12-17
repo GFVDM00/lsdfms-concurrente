@@ -14,6 +14,8 @@ de solicitudes, métricas y visualización de resultados de benchmarking.
 
 - **[Subirlo a AWS paso a paso](docs/DESPLIEGUE_NUBE.md)**: crear una VM, copiar
   el paquete, arrancar Docker y acceder desde tu navegador mediante SSH.
+- **[Despliegue en Azure y benchmark en la nube](docs/DESPLIEGUE_AZURE.md)**:
+  VM de Azure for Students, acceso público con token y evidencia de speedup.
 - **[Mejoras y alcance verificado](docs/MEJORAS_IMPLEMENTADAS.md)**.
 - `bash deploy.sh status` / `bash deploy.sh logs` / `bash deploy.sh stop`.
 - `bash deploy.sh backup` / `bash deploy.sh restore backups/ARCHIVO.tar.gz`.
