@@ -19,6 +19,10 @@ public final class PackEngineAdapter implements PackEngine {
 
     @Override
     public long pack(StorageEngine storage, int numThreads) throws IOException, InterruptedException {
+        synchronized (storage) { return compact(storage, numThreads); }
+    }
+
+    private long compact(StorageEngine storage, int numThreads) throws IOException, InterruptedException {
         if (!(storage instanceof MutableStorageEngine mutable)) {
             throw new IOException("El motor de almacenamiento no soporta reemplazo de archivo activo");
         }

@@ -1,108 +1,62 @@
 package pe.edu.unmsm.lsdfms.index;
 
-import java.io.IOException;
-import java.io.RandomAccessFile;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
+import java.io.*;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.List;
+import java.nio.file.StandardOpenOption;
 import java.util.concurrent.Callable;
 
-/** Una tarea por columna: construye un .idx propio sin compartir estado ni archivos. */
+/** Una tarea por columna, con sort externo y escritura secuencial buffered. */
 final class ColumnIndexTask implements Callable<ColumnIndexTask.Statistics> {
-
-    static final class IndexEntry {
-        final IndexKey key;
-        final long offset;
-
-        IndexEntry(IndexKey key, long offset) {
-            this.key = key;
-            this.offset = offset;
-        }
-    }
-
     static final class Statistics {
         final String column;
-        final long recordsRead;
-        final long activeRecords;
-        final long deletedRecords;
-        final long fileSize;
-
-        Statistics(String column, long recordsRead, long activeRecords,
-                   long deletedRecords, long fileSize) {
-            this.column = column;
-            this.recordsRead = recordsRead;
-            this.activeRecords = activeRecords;
-            this.deletedRecords = deletedRecords;
-            this.fileSize = fileSize;
+        final long recordsRead, activeRecords, deletedRecords, fileSize;
+        Statistics(String column, long read, long active, long deleted, long size) {
+            this.column = column; recordsRead = read; activeRecords = active; deletedRecords = deleted; fileSize = size;
         }
     }
-
-    private final Path snapshot;
-    private final Path output;
+    private final Path snapshot, output;
     private final ColumnKeyExtractor extractor;
     private final IndexScanner.Checkpoint checkpoint;
+    private final long memoryBytes;
 
-    ColumnIndexTask(Path snapshot, Path output, ColumnKeyExtractor extractor,
-                    IndexScanner.Checkpoint checkpoint) {
-        this.snapshot = snapshot;
-        this.output = output;
-        this.extractor = extractor;
-        this.checkpoint = checkpoint;
+    ColumnIndexTask(Path snapshot, Path output, ColumnKeyExtractor extractor, IndexScanner.Checkpoint checkpoint, long memoryBytes) {
+        this.snapshot = snapshot; this.output = output; this.extractor = extractor;
+        this.checkpoint = checkpoint; this.memoryBytes = memoryBytes;
     }
-
-    @Override
-    public Statistics call() throws Exception {
-        List<IndexEntry> entries = new ArrayList<>();
+    @Override public Statistics call() throws Exception {
+        boolean text = extractor.kind() == ColumnKeyExtractor.Kind.TEXT;
+        ExternalIndexSort sort = new ExternalIndexSort(output.getParent(), text, memoryBytes);
         IndexScanner.Statistics scanned = IndexScanner.scan(snapshot, checkpoint,
-                (offset, payload) -> entries.add(new IndexEntry(extractor.extract(payload), offset)));
-        entries.sort(Comparator.comparing((IndexEntry e) -> e.key).thenComparingLong(e -> e.offset));
-
-        Path keysTemp = output.resolveSibling(output.getFileName().toString() + ".keys");
+                (offset, payload) -> sort.add(extractor.extract(payload), offset));
+        Path sorted = sort.finish();
+        Path keysTemp = output.resolveSibling(output.getFileName() + ".keys");
         try {
-            long keysOffset = IndexFileFormat.HEADER_BYTES
+            long nextKeyPosition = IndexFileFormat.HEADER_BYTES
                     + extractor.column().getBytes(java.nio.charset.StandardCharsets.UTF_8).length
-                    + entries.size() * (long) IndexFileFormat.ENTRY_BYTES;
-            byte[] entryBytes = new byte[IndexFileFormat.ENTRY_BYTES];
-            ByteBuffer entryBuffer = ByteBuffer.wrap(entryBytes).order(ByteOrder.BIG_ENDIAN);
-            try (RandomAccessFile index = new RandomAccessFile(output.toFile(), "rw");
-                 RandomAccessFile keys = new RandomAccessFile(keysTemp.toFile(), "rw")) {
-                index.setLength(0);
-                keys.setLength(0);
-                IndexFileFormat.writeHeader(index, extractor.kind(), extractor.column(), entries.size());
-                long nextKeyPosition = keysOffset;
-                for (IndexEntry entry : entries) {
-                    long keyCode;
-                    if (entry.key.isText()) {
-                        keyCode = nextKeyPosition;
-                        byte[] bytes = entry.key.bytes();
-                        keys.writeShort(bytes.length);
-                        keys.write(bytes);
+                    + scanned.activeRecords * IndexFileFormat.ENTRY_BYTES;
+            try (DataOutputStream index = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(output), 64 * 1024));
+                 DataOutputStream keys = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(keysTemp), 64 * 1024));
+                 ExternalIndexSort.Reader reader = new ExternalIndexSort.Reader(sorted, text)) {
+                IndexFileFormat.writeHeader(index, extractor.kind(), extractor.column(), scanned.activeRecords);
+                while (reader.advance()) {
+                    if (Thread.currentThread().isInterrupted()) throw new InterruptedException("INDEX cancelado");
+                    ExternalIndexSort.Entry entry = reader.current;
+                    if (text) {
+                        index.writeLong(nextKeyPosition);
+                        byte[] bytes = entry.key().bytes();
+                        keys.writeShort(bytes.length); keys.write(bytes);
                         nextKeyPosition += 2L + bytes.length;
-                    } else {
-                        keyCode = entry.key.longValue();
-                    }
-                    entryBuffer.clear();
-                    entryBuffer.putLong(keyCode).putLong(entry.offset);
-                    index.write(entryBytes);
+                    } else index.writeLong(entry.key().longValue());
+                    index.writeLong(entry.offset());
                 }
-                keys.seek(0);
-                byte[] copyBuffer = new byte[64 * 1024];
-                int count;
-                while ((count = keys.read(copyBuffer)) != -1) {
-                    index.write(copyBuffer, 0, count);
-                }
-                if (index.getFilePointer() != nextKeyPosition) {
-                    throw new IOException("El tamano del indice no coincide con sus entradas");
-                }
+                keys.flush();
+                try (InputStream input = Files.newInputStream(keysTemp)) { input.transferTo(index); }
             }
-            return new Statistics(extractor.column(), scanned.recordsRead,
-                    scanned.activeRecords, scanned.deletedRecords, Files.size(output));
-        } finally {
-            Files.deleteIfExists(keysTemp);
-        }
+            if (Files.size(output) != nextKeyPosition) throw new IOException("Tamano del indice inconsistente");
+            try (FileChannel channel = FileChannel.open(output, StandardOpenOption.WRITE)) { channel.force(true); }
+            return new Statistics(extractor.column(), scanned.recordsRead, scanned.activeRecords, scanned.deletedRecords, Files.size(output));
+        } finally { Files.deleteIfExists(keysTemp); Files.deleteIfExists(sorted); }
     }
 }

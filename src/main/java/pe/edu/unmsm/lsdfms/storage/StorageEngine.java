@@ -32,6 +32,11 @@ public interface StorageEngine extends AutoCloseable {
      */
     boolean markAsDeleted(long offset) throws IOException;
 
+    /** El motor debe ofrecer rollback antes de habilitar actualizaciones. */
+    default long update(long offset, InsurancePolicy record) throws IOException {
+        throw new UnsupportedOperationException("Actualizacion atomica no soportada por este motor");
+    }
+
     /**
      * Retorna el tamaño actual del archivo de datos en bytes.
      */

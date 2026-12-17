@@ -1,415 +1,327 @@
 package pe.edu.unmsm.lsdfms.server;
 
 import com.sun.net.httpserver.HttpExchange;
-import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import pe.edu.unmsm.lsdfms.index.IndexEngine;
 import pe.edu.unmsm.lsdfms.model.InsurancePolicy;
 import pe.edu.unmsm.lsdfms.pack.PackEngine;
-import pe.edu.unmsm.lsdfms.queue.QueueDispatcher;
-import pe.edu.unmsm.lsdfms.queue.RequestCommand;
-import pe.edu.unmsm.lsdfms.queue.RequestType;
-import pe.edu.unmsm.lsdfms.queue.ResponseResult;
-import pe.edu.unmsm.lsdfms.queue.ThreadSafeRequestQueue;
+import pe.edu.unmsm.lsdfms.queue.*;
 import pe.edu.unmsm.lsdfms.storage.StorageEngine;
+import pe.edu.unmsm.lsdfms.storage.Metadata;
 
 import java.io.*;
+import java.lang.management.ManagementFactory;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
-import java.util.HashMap;
-import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicLong;
 
-/**
- * Servidor HTTP Nativo ligero en Java (sin dependencias externas).
- * Implementado por Brandon (Módulo 2).
- * 
- * Cumple con:
- *  - RF-03: Endpoints REST para CRUD y consultas.
- *  - RF-04: Recibe peticiones y las encola en ThreadSafeRequestQueue.
- *  - RF-07: Endpoint de Mantenimiento coordinado en la nube (PACK + INDEX).
- *  - RNF-01: Implementado exclusivamente con com.sun.net.httpserver.HttpServer.
- *  - RNF-04: Listo para desplegar en instancias de nube (AWS EC2 / Azure VM / GCP).
- */
+/** API nativa con admision acotada, mantenimiento indivisible y lecturas coordinadas. */
 public class NativeHttpServer {
-
     private final int port;
     private final StorageEngine storageEngine;
     private final ThreadSafeRequestQueue requestQueue;
     private final QueueDispatcher queueDispatcher;
-
+    private final ServerSettings settings;
+    private final Semaphore admission;
+    private final AtomicLong httpRequests = new AtomicLong(), httpErrors = new AtomicLong();
     private IndexEngine indexEngine;
     private HttpServer server;
     private ExecutorService threadPool;
+    private volatile Metadata lastMetadata;
+    private final Path activeDataPath;
 
     public NativeHttpServer(int port, StorageEngine storageEngine, int queueCapacity) {
-        this.port = port;
-        this.storageEngine = storageEngine;
-        this.requestQueue = new ThreadSafeRequestQueue(queueCapacity);
-        this.queueDispatcher = new QueueDispatcher(this.requestQueue, this.storageEngine);
+        this(port, storageEngine, queueCapacity, ServerSettings.defaults());
     }
-
-    public void setPackEngine(PackEngine packEngine) {
-        this.queueDispatcher.setPackEngine(packEngine);
+    public NativeHttpServer(int port, StorageEngine storageEngine, int queueCapacity, ServerSettings settings) {
+        this.port = port; this.storageEngine = storageEngine; this.settings = settings;
+        requestQueue = new ThreadSafeRequestQueue(queueCapacity);
+        queueDispatcher = new QueueDispatcher(requestQueue, storageEngine);
+        queueDispatcher.setPackThreads(settings.packThreads());
+        admission = new Semaphore(settings.httpConcurrency());
+        lastMetadata = storageEngine.getMetadata();
+        activeDataPath = Path.of(lastMetadata.getActiveDataFile()).toAbsolutePath().normalize();
     }
-
-    public void setIndexEngine(IndexEngine indexEngine) {
-        this.indexEngine = indexEngine;
-        this.queueDispatcher.setIndexEngine(indexEngine);
-    }
+    public void setPackEngine(PackEngine engine) { queueDispatcher.setPackEngine(engine); }
+    public void setIndexEngine(IndexEngine engine) { indexEngine = engine; queueDispatcher.setIndexEngine(engine); }
+    public ThreadSafeRequestQueue getRequestQueue() { return requestQueue; }
 
     public synchronized void start() throws IOException {
-        int workers = Math.max(4, Runtime.getRuntime().availableProcessors() * 2);
-        this.threadPool = Executors.newFixedThreadPool(workers, r -> {
-            Thread t = new Thread(r, "HttpWorker-" + System.nanoTime() % 1000);
-            t.setDaemon(true);
-            return t;
-        });
-
-        this.queueDispatcher.start();
-
-        this.server = HttpServer.create(new InetSocketAddress(this.port), 0);
-        this.server.setExecutor(this.threadPool);
-
-        // Registro de Handlers REST
-        this.server.createContext("/api/policies", new PoliciesHandler());
-        this.server.createContext("/api/search", new SearchHandler());
-        this.server.createContext("/api/maintenance", new MaintenanceHandler());
-        this.server.createContext("/api/status", new StatusHandler());
-        this.server.createContext("/api/health", new HealthHandler());
-        this.server.createContext("/", new StaticFileHandler());
-
-        this.server.start();
-        System.out.println("[Brandon] Servidor HTTP iniciado en http://localhost:" + port);
-        System.out.println("[Brandon] Cola sincronizada activa con capacidad: " + requestQueue.capacity());
+        server = HttpServer.create(new InetSocketAddress(settings.bindAddress(), port), 128);
+        threadPool = Executors.newVirtualThreadPerTaskExecutor();
+        server.setExecutor(threadPool);
+        server.createContext("/", this::handle);
+        queueDispatcher.start();
+        server.start();
+        System.out.println("[LSDFMS] HTTP en puerto " + server.getAddress().getPort());
     }
 
     public synchronized void stop(int delaySeconds) {
-        if (server != null) {
-            server.stop(delaySeconds);
+        queueDispatcher.stop();
+        boolean interrupted = false;
+        for (;;) {
+            try { queueDispatcher.awaitTermination(); break; }
+            catch (InterruptedException e) { interrupted = true; }
         }
-        if (queueDispatcher != null) {
-            queueDispatcher.stop();
-        }
+        if (server != null) server.stop(delaySeconds);
         if (threadPool != null) {
             threadPool.shutdown();
+            try { if (!threadPool.awaitTermination(10, TimeUnit.SECONDS)) threadPool.shutdownNow(); }
+            catch (InterruptedException e) { interrupted = true; threadPool.shutdownNow(); }
         }
-        System.out.println("[Brandon] Servidor HTTP y cola detenidos ordenadamente.");
+        if (interrupted) Thread.currentThread().interrupt();
     }
 
-    public ThreadSafeRequestQueue getRequestQueue() {
-        return requestQueue;
-    }
-
-    // ==========================================
-    // HANDLERS HTTP
-    // ==========================================
-
-    private class PoliciesHandler implements HttpHandler {
-        @Override
-        public void handle(HttpExchange exchange) throws IOException {
-            addCorsHeaders(exchange);
-            String method = exchange.getRequestMethod().toUpperCase();
-
-            if ("OPTIONS".equals(method)) {
-                exchange.sendResponseHeaders(204, -1);
-                return;
+    private void handle(HttpExchange exchange) throws IOException {
+        httpRequests.incrementAndGet();
+        String path = exchange.getRequestURI().getPath();
+        boolean health = path.equals("/api/health");
+        boolean admitted = health || admission.tryAcquire();
+        try {
+            exchange.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
+            if (!admitted) { unavailable(exchange, "Limite de solicitudes simultaneas"); return; }
+            if (path.startsWith("/api/") && !health && !authorized(exchange)) {
+                exchange.getResponseHeaders().set("WWW-Authenticate", "Bearer");
+                sendJson(exchange, 401, message("Token de acceso requerido")); return;
             }
-
-            try {
-                switch (method) {
-                    case "POST" -> handleInsert(exchange);
-                    case "PUT" -> handleUpdate(exchange);
-                    case "DELETE" -> handleDelete(exchange);
-                    case "GET" -> handleGet(exchange);
-                    default -> sendJson(exchange, 405, SimpleJson.responseMessage(false, "Metodo no permitido", -1));
+            switch (path) {
+                case "/api/health" -> {
+                    boolean ready = queueDispatcher.isRunning() && !requestQueue.isClosed();
+                    sendJson(exchange, ready ? 200 : 503, "{\"status\":\"" + (ready ? "UP" : "STOPPING") + "\"}");
                 }
-            } catch (Exception e) {
-                sendJson(exchange, 500, SimpleJson.responseMessage(false, "Error interno: " + e.getMessage(), -1));
-            }
-        }
-
-        private void handleInsert(HttpExchange exchange) throws Exception {
-            String body = readRequestBody(exchange);
-            InsurancePolicy policy = SimpleJson.parsePolicy(body);
-
-            RequestCommand<InsurancePolicy> cmd = RequestCommand.ofInsert(policy);
-            requestQueue.enqueue(cmd);
-
-            ResponseResult result = cmd.getFutureResponse().get(5, TimeUnit.SECONDS);
-
-            if (result.isSuccess()) {
-                sendJson(exchange, 201, SimpleJson.responseMessage(true, result.getMessage(), result.getAffectedOffset()));
-            } else {
-                sendJson(exchange, 400, SimpleJson.responseMessage(false, result.getMessage(), -1));
-            }
-        }
-
-        private void handleUpdate(HttpExchange exchange) throws Exception {
-            Map<String, String> query = parseQuery(exchange.getRequestURI());
-            if (!query.containsKey("offset")) {
-                sendJson(exchange, 400, SimpleJson.responseMessage(false,
-                        "Parametro 'offset' es requerido", -1));
-                return;
-            }
-            long offset = Long.parseLong(query.get("offset"));
-            String body = readRequestBody(exchange);
-            InsurancePolicy policy = SimpleJson.parsePolicy(body);
-            RequestCommand<InsurancePolicy> cmd = RequestCommand.ofUpdate(offset, policy);
-            requestQueue.enqueue(cmd);
-
-            ResponseResult result = cmd.getFutureResponse().get(5, TimeUnit.SECONDS);
-            if (result.isSuccess()) {
-                sendJson(exchange, 200, SimpleJson.responseMessage(true,
-                        result.getMessage(), result.getAffectedOffset()));
-            } else {
-                sendJson(exchange, 404, SimpleJson.responseMessage(false,
-                        result.getMessage(), offset));
-            }
-        }
-
-        private void handleDelete(HttpExchange exchange) throws Exception {
-            Map<String, String> query = parseQuery(exchange.getRequestURI());
-            if (!query.containsKey("offset")) {
-                sendJson(exchange, 400, SimpleJson.responseMessage(false, "Parametro 'offset' es requerido", -1));
-                return;
-            }
-
-            long offset = Long.parseLong(query.get("offset"));
-            RequestCommand<Void> cmd = RequestCommand.ofDelete(offset);
-            requestQueue.enqueue(cmd);
-
-            ResponseResult result = cmd.getFutureResponse().get(5, TimeUnit.SECONDS);
-            if (result.isSuccess()) {
-                sendJson(exchange, 200, SimpleJson.responseMessage(true, result.getMessage(), offset));
-            } else {
-                sendJson(exchange, 404, SimpleJson.responseMessage(false, result.getMessage(), offset));
-            }
-        }
-
-        private void handleGet(HttpExchange exchange) throws IOException {
-            Map<String, String> query = parseQuery(exchange.getRequestURI());
-            if (!query.containsKey("offset")) {
-                sendJson(exchange, 400, SimpleJson.responseMessage(false, "Parametro 'offset' es requerido", -1));
-                return;
-            }
-
-            long offset = Long.parseLong(query.get("offset"));
-            try {
-                InsurancePolicy policy = storageEngine.readAt(offset);
-                if (policy == null) {
-                    sendJson(exchange, 404, SimpleJson.responseMessage(false, "Registro no encontrado", offset));
-                } else {
-                    sendJson(exchange, 200, SimpleJson.policyToJson(policy, offset));
+                case "/api/status" -> {
+                    requireMethod(exchange, "GET");
+                    boolean fresh = refreshMetadata();
+                    String json = SimpleJson.metadataToJson(lastMetadata, requestQueue.size());
+                    sendJson(exchange, 200, json.substring(0, json.length() - 1) + ",\"snapshotOnly\":" + !fresh + "}");
                 }
-            } catch (UnsupportedOperationException e) {
-                sendJson(exchange, 501, SimpleJson.responseMessage(false,
-                        "El motor de almacenamiento no soporta lectura directa", offset));
-            } catch (Exception e) {
-                sendJson(exchange, 404, SimpleJson.responseMessage(false, "Error leyendo offset " + offset + ": " + e.getMessage(), offset));
-            }
-        }
-    }
-
-    /**
-     * Handler de Busqueda Rapida O(log n) por indice (RF-02)
-     */
-    private class SearchHandler implements HttpHandler {
-        @Override
-        public void handle(HttpExchange exchange) throws IOException {
-            addCorsHeaders(exchange);
-            if ("OPTIONS".equalsIgnoreCase(exchange.getRequestMethod())) {
-                exchange.sendResponseHeaders(204, -1);
-                return;
-            }
-
-            Map<String, String> query = parseQuery(exchange.getRequestURI());
-            String column = query.get("column");
-            String key = query.get("key");
-
-            if (column == null || key == null) {
-                sendJson(exchange, 400, SimpleJson.responseMessage(false, "Parametros 'column' y 'key' son obligatorios", -1));
-                return;
-            }
-
-            if (indexEngine == null) {
-                sendJson(exchange, 503, SimpleJson.responseMessage(false,
-                        "Motor de indices no configurado", -1));
-                return;
-            }
-
-            try {
-                Object searchKey = "id".equalsIgnoreCase(column) ? parseLongKey(key) : key;
-                long offset = indexEngine.searchOffset(column, searchKey);
-                if (offset < 0) {
-                    sendJson(exchange, 404, SimpleJson.responseMessage(false, "No se encontro ningun registro para " + column + "=" + key, -1));
-                } else {
-                    InsurancePolicy policy = storageEngine.readAt(offset);
-                    sendJson(exchange, 200, SimpleJson.policyToJson(policy, offset));
+                case "/api/metrics" -> { requireMethod(exchange, "GET"); sendJson(exchange, 200, metrics()); }
+                case "/metrics" -> { if (!authorized(exchange)) { sendJson(exchange, 401, message("Token requerido")); return; }
+                    requireMethod(exchange, "GET"); sendText(exchange, 200, "text/plain; version=0.0.4", prometheus()); }
+                case "/api/requests" -> requests(exchange);
+                case "/api/policies" -> policies(exchange);
+                case "/api/search" -> search(exchange);
+                case "/api/maintenance" -> {
+                    requireMethod(exchange, "POST");
+                    String operation = query(exchange.getRequestURI()).getOrDefault("operation", "all");
+                    RequestType type = switch (operation) {
+                        case "all" -> RequestType.MAINTENANCE_ALL;
+                        case "pack" -> RequestType.MAINTENANCE_PACK;
+                        case "index" -> RequestType.MAINTENANCE_INDEX;
+                        default -> throw new IllegalArgumentException("Operacion: all, pack o index");
+                    };
+                    submit(exchange, new RequestCommand<>(type, null, -1), 200);
                 }
-            } catch (NumberFormatException e) {
-                sendJson(exchange, 400, SimpleJson.responseMessage(false,
-                        "La clave de id debe ser numerica", -1));
-            } catch (Exception e) {
-                sendJson(exchange, 500, SimpleJson.responseMessage(false, "Error en busqueda: " + e.getMessage(), -1));
+                default -> staticFile(exchange, path);
             }
-        }
-
-        private long parseLongKey(String key) {
-            try {
-                return Long.parseLong(key);
-            } catch (NumberFormatException e) {
-                throw new NumberFormatException("id no numerico: " + key);
-            }
+        } catch (HttpError e) {
+            sendJson(exchange, e.status, message(e.getMessage()));
+        } catch (IllegalArgumentException e) {
+            sendJson(exchange, 400, message(e.getMessage()));
+        } catch (Exception e) {
+            System.err.println("{\"level\":\"ERROR\",\"event\":\"http_failure\",\"path\":\"" + path.replace("\"", "") + "\"}");
+            sendJson(exchange, 500, message("Error interno; consulte los logs del servidor"));
+        } finally {
+            if (admitted && !health) admission.release();
+            exchange.close();
         }
     }
 
-    /**
-     * Handler de Mantenimiento Coordinado PACK e INDEX en la nube (RF-07)
-     */
-    private class MaintenanceHandler implements HttpHandler {
-        @Override
-        public void handle(HttpExchange exchange) throws IOException {
-            addCorsHeaders(exchange);
-            if ("OPTIONS".equalsIgnoreCase(exchange.getRequestMethod())) {
-                exchange.sendResponseHeaders(204, -1);
-                return;
-            }
+    private boolean authorized(HttpExchange exchange) {
+        if (settings.apiToken().isEmpty()) return true;
+        String header = exchange.getRequestHeaders().getFirst("Authorization");
+        return header != null && MessageDigest.isEqual(header.getBytes(StandardCharsets.UTF_8),
+                ("Bearer " + settings.apiToken()).getBytes(StandardCharsets.UTF_8));
+    }
 
-            if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
-                sendJson(exchange, 405, SimpleJson.responseMessage(false, "Solo se permite POST para mantenimiento", -1));
-                return;
-            }
-
-            try {
-                // 1. Encolar PACK
-                RequestCommand<Void> packCmd = new RequestCommand<>(RequestType.MAINTENANCE_PACK, null, -1);
-                requestQueue.enqueue(packCmd);
-                ResponseResult packRes = packCmd.getFutureResponse().get(300, TimeUnit.SECONDS);
-                if (!packRes.isSuccess()) {
-                    sendJson(exchange, 500, SimpleJson.responseMessage(false,
-                            "PACK fallo: " + packRes.getMessage(), -1));
-                    return;
+    private void policies(HttpExchange exchange) throws IOException {
+        try {
+            switch (exchange.getRequestMethod()) {
+                case "POST" -> submit(exchange, RequestCommand.ofInsert(parsePolicy(exchange)), 201);
+                case "PUT" -> submit(exchange, RequestCommand.ofUpdate(offset(exchange), parsePolicy(exchange)), 200);
+                case "DELETE" -> submit(exchange, RequestCommand.ofDelete(offset(exchange)), 200);
+                case "GET" -> {
+                    long offset = offset(exchange);
+                    queueDispatcher.getDataLock().readLock().lock();
+                    try {
+                        InsurancePolicy policy = storageEngine.readAt(offset);
+                        if (policy == null || policy.isDeleted()) sendJson(exchange, 404, message("Registro no encontrado"));
+                        else sendJson(exchange, 200, SimpleJson.policyToJson(policy, offset));
+                    } catch (IOException e) { sendJson(exchange, 404, message(e.getMessage())); }
+                    finally { queueDispatcher.getDataLock().readLock().unlock(); }
                 }
-
-                // 2. Encolar INDEX
-                RequestCommand<Void> indexCmd = new RequestCommand<>(RequestType.MAINTENANCE_INDEX, null, -1);
-                requestQueue.enqueue(indexCmd);
-                ResponseResult indexRes = indexCmd.getFutureResponse().get(300, TimeUnit.SECONDS);
-
-                boolean ok = indexRes.isSuccess();
-                String msg = "Mantenimiento completado. " + packRes.getMessage() + " | " + indexRes.getMessage();
-                sendJson(exchange, ok ? 200 : 500, SimpleJson.responseMessage(ok, msg, -1));
-
-            } catch (Exception e) {
-                sendJson(exchange, 500, SimpleJson.responseMessage(false, "Error en ciclo de mantenimiento: " + e.getMessage(), -1));
+                default -> sendJson(exchange, 405, message("Metodo no permitido"));
             }
-        }
+        } catch (IllegalArgumentException e) { sendJson(exchange, 400, message(e.getMessage())); }
     }
 
-    private class StatusHandler implements HttpHandler {
-        @Override
-        public void handle(HttpExchange exchange) throws IOException {
-            addCorsHeaders(exchange);
-            if ("OPTIONS".equalsIgnoreCase(exchange.getRequestMethod())) {
-                exchange.sendResponseHeaders(204, -1);
-                return;
-            }
-            String json = SimpleJson.metadataToJson(storageEngine.getMetadata(), requestQueue.size());
-            sendJson(exchange, 200, json);
+    private InsurancePolicy parsePolicy(HttpExchange exchange) throws IOException {
+        byte[] body = exchange.getRequestBody().readNBytes(settings.maxBodyBytes() + 1);
+        if (body.length > settings.maxBodyBytes()) throw new HttpError(413, "Cuerpo demasiado grande");
+        InsurancePolicy policy = SimpleJson.parsePolicy(new String(body, StandardCharsets.UTF_8));
+        if (policy.getId() < 0 || !Double.isFinite(policy.getPrima()) || policy.getPrima() < 0) {
+            throw new IllegalArgumentException("Id y prima deben ser validos y no negativos");
         }
+        return policy;
     }
 
-    private class HealthHandler implements HttpHandler {
-        @Override
-        public void handle(HttpExchange exchange) throws IOException {
-            addCorsHeaders(exchange);
-            String healthJson = "{\"status\":\"UP\",\"timestamp\":" + System.currentTimeMillis() + "}";
-            sendJson(exchange, 200, healthJson);
-        }
+    private static long offset(HttpExchange exchange) {
+        long offset = Long.parseLong(query(exchange.getRequestURI()).getOrDefault("offset", "-1"));
+        if (offset < 0) throw new IllegalArgumentException("Parametro offset no negativo requerido");
+        return offset;
     }
 
-    private class StaticFileHandler implements HttpHandler {
-        @Override
-        public void handle(HttpExchange exchange) throws IOException {
-            String path = exchange.getRequestURI().getPath();
-            if (path == null || path.equals("/")) {
-                path = "/index.html";
+    private void search(HttpExchange exchange) throws IOException {
+        requireMethod(exchange, "GET");
+        Map<String, String> query = query(exchange.getRequestURI());
+        String column = query.get("column"), key = query.get("key");
+        if (column == null || key == null) throw new IllegalArgumentException("column y key son obligatorios");
+        queueDispatcher.getDataLock().readLock().lock();
+        try {
+            if (indexEngine == null || !storageEngine.getMetadata().isIndexSynced()) {
+                sendJson(exchange, 409, message("Indice desactualizado: ejecute INDEX")); return;
             }
-
-            File file = new File("src/main/resources/public" + path);
-            if (!file.exists() || file.isDirectory()) {
-                String notFound = "<h1>404 Not Found</h1><p>Cliente web en desarrollo por Cicilis.</p>";
-                byte[] bytes = notFound.getBytes(StandardCharsets.UTF_8);
-                exchange.getResponseHeaders().set("Content-Type", "text/html; charset=UTF-8");
-                exchange.sendResponseHeaders(404, bytes.length);
-                try (OutputStream os = exchange.getResponseBody()) {
-                    os.write(bytes);
-                }
-                return;
-            }
-
-            String contentType = "text/plain";
-            if (path.endsWith(".html")) contentType = "text/html; charset=UTF-8";
-            else if (path.endsWith(".css")) contentType = "text/css; charset=UTF-8";
-            else if (path.endsWith(".js")) contentType = "application/javascript; charset=UTF-8";
-
-            byte[] bytes = java.nio.file.Files.readAllBytes(file.toPath());
-            exchange.getResponseHeaders().set("Content-Type", contentType);
-            exchange.sendResponseHeaders(200, bytes.length);
-            try (OutputStream os = exchange.getResponseBody()) {
-                os.write(bytes);
-            }
-        }
+            long offset = indexEngine.searchOffset(column, column.equals("id") ? Long.parseLong(key) : key);
+            if (offset < 0) { sendJson(exchange, 404, message("Registro no encontrado")); return; }
+            InsurancePolicy policy = storageEngine.readAt(offset);
+            if (policy == null || policy.isDeleted()) sendJson(exchange, 404, message("Registro no encontrado"));
+            else sendJson(exchange, 200, SimpleJson.policyToJson(policy, offset));
+        } finally { queueDispatcher.getDataLock().readLock().unlock(); }
     }
 
-    // ==========================================
-    // METODOS AUXILIARES
-    // ==========================================
-
-    private static void addCorsHeaders(HttpExchange exchange) {
-        exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
-        exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, DELETE, PUT, OPTIONS");
-        exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, Authorization");
-    }
-
-    private static String readRequestBody(HttpExchange exchange) throws IOException {
-        try (InputStream is = exchange.getRequestBody();
-             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
-            byte[] buffer = new byte[1024];
-            int read;
-            while ((read = is.read(buffer)) != -1) {
-                baos.write(buffer, 0, read);
+    private void submit(HttpExchange exchange, RequestCommand<?> command, int successStatus) throws IOException {
+        try {
+            if (!requestQueue.enqueue(command, settings.enqueueTimeoutMs(), TimeUnit.MILLISECONDS)) {
+                unavailable(exchange, "Cola llena; solicitud no aceptada"); return;
             }
-            return baos.toString(StandardCharsets.UTF_8);
-        }
+            exchange.getResponseHeaders().set("X-Request-Id", command.getRequestId());
+            try {
+                ResponseResult result = command.getFutureResponse().get(settings.responseTimeoutMs(), TimeUnit.MILLISECONDS);
+                String json = SimpleJson.responseMessage(result.isSuccess(), result.getMessage(), result.getAffectedOffset());
+                sendJson(exchange, result.isSuccess() ? successStatus : 400,
+                        json.substring(0, json.length() - 1) + ",\"requestId\":\"" + command.getRequestId() + "\"}");
+            } catch (TimeoutException e) {
+                exchange.getResponseHeaders().set("Location", "/api/requests?id=" + command.getRequestId());
+                sendJson(exchange, 202, requestJson(command));
+            } catch (CancellationException e) { sendJson(exchange, 409, requestJson(command)); }
+            catch (ExecutionException e) { sendJson(exchange, 400, message(e.getCause().getMessage())); }
+        } catch (RejectedExecutionException e) { unavailable(exchange, "Servidor cerrando; solicitud no aceptada"); }
+        catch (InterruptedException e) { Thread.currentThread().interrupt(); sendJson(exchange, 503, message("Espera interrumpida; consulte el identificador de solicitud")); }
     }
 
-    private static void sendJson(HttpExchange exchange, int statusCode, String jsonResponse) throws IOException {
-        byte[] bytes = jsonResponse.getBytes(StandardCharsets.UTF_8);
-        exchange.getResponseHeaders().set("Content-Type", "application/json; charset=UTF-8");
-        exchange.sendResponseHeaders(statusCode, bytes.length);
-        try (OutputStream os = exchange.getResponseBody()) {
-            os.write(bytes);
+    private void requests(HttpExchange exchange) throws IOException {
+        String id = query(exchange.getRequestURI()).get("id");
+        if (exchange.getRequestMethod().equals("DELETE")) {
+            if (id == null) throw new IllegalArgumentException("id requerido");
+            boolean cancelled = requestQueue.cancel(id);
+            sendJson(exchange, cancelled ? 200 : 409, SimpleJson.responseMessage(cancelled,
+                    cancelled ? "Solicitud cancelada" : "Cancelacion solo disponible mientras la solicitud sigue en cola", -1));
+            return;
+        }
+        requireMethod(exchange, "GET");
+        var requests = requestQueue.recentRequests();
+        if (id != null) {
+            var command = requests.stream().filter(r -> r.getRequestId().equals(id)).findFirst();
+            sendJson(exchange, command.isPresent() ? 200 : 404,
+                    command.map(this::requestJson).orElse(message("Solicitud no encontrada en historial reciente")));
+        } else {
+            sendJson(exchange, 200, "[" + String.join(",", requests.stream().map(this::requestJson).toList()) + "]");
         }
     }
-
-    private static Map<String, String> parseQuery(URI uri) {
-        Map<String, String> map = new HashMap<>();
-        String query = uri.getQuery();
-        if (query == null) return map;
-        String[] pairs = query.split("&");
-        for (String pair : pairs) {
-            String[] kv = pair.split("=");
-            if (kv.length == 2) {
-                map.put(kv[0], kv[1]);
-            } else if (kv.length == 1) {
-                map.put(kv[0], "");
-            }
+    private String requestJson(RequestCommand<?> command) {
+        String result = "";
+        if (command.getFailureMessage() != null) result = ",\"error\":\"" + SimpleJson.escape(command.getFailureMessage()) + "\"";
+        if (command.getFutureResponse().isDone() && !command.getFutureResponse().isCompletedExceptionally()) {
+            ResponseResult response = command.getFutureResponse().getNow(null);
+            if (response != null) result = ",\"result\":" + SimpleJson.responseMessage(response.isSuccess(), response.getMessage(), response.getAffectedOffset());
         }
-        return map;
+        return String.format(Locale.ROOT, "{\"requestId\":\"%s\",\"type\":\"%s\",\"state\":\"%s\",\"timestamp\":%d,\"queueWaitMs\":%.3f,\"processingMs\":%.3f%s}",
+                command.getRequestId(), command.getType(), command.getState(), command.getTimestamp(), command.getQueueWaitMs(), command.getProcessingMs(), result);
+    }
+
+    private String metrics() throws IOException {
+        var memory = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
+        var os = ManagementFactory.getOperatingSystemMXBean();
+        double cpu = os instanceof com.sun.management.OperatingSystemMXBean bean ? bean.getProcessCpuLoad() : -1;
+        Path data = activeDataPath.getParent();
+        long free = Files.getFileStore(data).getUsableSpace();
+        return String.format(Locale.ROOT, "{\"processors\":%d,\"processCpuLoad\":%.4f,\"heapUsedBytes\":%d,\"heapMaxBytes\":%d,\"diskFreeBytes\":%d,\"dataBytes\":%d,\"queueSize\":%d,\"queueCapacity\":%d,\"accepted\":%d,\"dequeued\":%d,\"rejected\":%d,\"cancelled\":%d,\"httpRequests\":%d,\"httpErrors\":%d,\"packThreads\":%d,\"indexThreads\":%d,\"indexMemoryMb\":%d,\"completed\":%d,\"failed\":%d,\"queueWaitTotalMs\":%.3f,\"processingTotalMs\":%.3f}",
+                os.getAvailableProcessors(), cpu, memory.getUsed(), memory.getMax(), free, Files.size(activeDataPath), requestQueue.size(), requestQueue.capacity(),
+                requestQueue.getTotalEnqueuedCount(), requestQueue.getTotalDequeuedCount(), requestQueue.getRejectedCount(), requestQueue.getCancelledCount(),
+                httpRequests.get(), httpErrors.get(), settings.packThreads(), settings.indexThreads(), settings.indexMemoryMb(),
+                queueDispatcher.getCompletedCount(), queueDispatcher.getFailedCount(), queueDispatcher.getWaitMillis(), queueDispatcher.getProcessingMillis());
+    }
+    private String prometheus() throws IOException {
+        return "# TYPE lsdfms_queue_size gauge\nlsdfms_queue_size " + requestQueue.size()
+                + "\n# TYPE lsdfms_requests_accepted_total counter\nlsdfms_requests_accepted_total " + requestQueue.getTotalEnqueuedCount()
+                + "\n# TYPE lsdfms_requests_rejected_total counter\nlsdfms_requests_rejected_total " + requestQueue.getRejectedCount()
+                + "\n# TYPE lsdfms_heap_used_bytes gauge\nlsdfms_heap_used_bytes " + ManagementFactory.getMemoryMXBean().getHeapMemoryUsage().getUsed()
+                + "\n# TYPE lsdfms_data_bytes gauge\nlsdfms_data_bytes " + Files.size(activeDataPath)
+                + "\n# TYPE lsdfms_operations_completed_total counter\nlsdfms_operations_completed_total " + queueDispatcher.getCompletedCount()
+                + "\n# TYPE lsdfms_operations_failed_total counter\nlsdfms_operations_failed_total " + queueDispatcher.getFailedCount() + "\n";
+    }
+
+    private boolean refreshMetadata() {
+        if (!queueDispatcher.getDataLock().readLock().tryLock()) return false;
+        try { lastMetadata = storageEngine.getMetadata(); return true; }
+        finally { queueDispatcher.getDataLock().readLock().unlock(); }
+    }
+
+    private void staticFile(HttpExchange exchange, String path) throws IOException {
+        requireMethod(exchange, "GET");
+        if (path.equals("/")) path = "/index.html";
+        Path relative = Path.of(path.substring(1)).normalize();
+        if (relative.isAbsolute() || relative.startsWith("..") || path.contains("\\") || path.indexOf('\0') >= 0) {
+            sendJson(exchange, 403, message("Ruta no permitida")); return;
+        }
+        String resource = "/public/" + relative.toString().replace(File.separatorChar, '/');
+        InputStream input = NativeHttpServer.class.getResourceAsStream(resource);
+        if (input == null) {
+            Path root = Path.of("src/main/resources/public").toAbsolutePath().normalize();
+            Path file = root.resolve(relative).normalize();
+            if (file.startsWith(root) && Files.isRegularFile(file) && file.toRealPath().startsWith(root.toRealPath())) input = Files.newInputStream(file);
+        }
+        if (input == null) { sendJson(exchange, 404, message("Archivo no encontrado")); return; }
+        String type = path.endsWith(".html") ? "text/html; charset=UTF-8" : path.endsWith(".js") ? "application/javascript; charset=UTF-8"
+                : path.endsWith(".css") ? "text/css; charset=UTF-8" : "text/plain; charset=UTF-8";
+        try (InputStream content = input) { sendText(exchange, 200, type, new String(content.readAllBytes(), StandardCharsets.UTF_8)); }
+    }
+    private static void requireMethod(HttpExchange exchange, String method) {
+        if (!exchange.getRequestMethod().equals(method)) throw new HttpError(405, "Metodo no permitido");
+    }
+    private void unavailable(HttpExchange exchange, String reason) throws IOException {
+        exchange.getResponseHeaders().set("Retry-After", "1"); sendJson(exchange, 503, message(reason));
+    }
+    private static String message(String text) { return SimpleJson.responseMessage(false, text == null ? "Error" : text, -1); }
+    private void sendJson(HttpExchange exchange, int status, String json) throws IOException {
+        if (status >= 400) httpErrors.incrementAndGet();
+        sendText(exchange, status, "application/json; charset=UTF-8", json);
+    }
+    private static void sendText(HttpExchange exchange, int status, String type, String text) throws IOException {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", type);
+        exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        exchange.sendResponseHeaders(status, bytes.length);
+        exchange.getResponseBody().write(bytes);
+    }
+    private static Map<String, String> query(URI uri) {
+        Map<String, String> result = new HashMap<>();
+        if (uri.getRawQuery() == null) return result;
+        for (String pair : uri.getRawQuery().split("&")) {
+            String[] entry = pair.split("=", 2);
+            result.put(URLDecoder.decode(entry[0], StandardCharsets.UTF_8), entry.length == 2 ? URLDecoder.decode(entry[1], StandardCharsets.UTF_8) : "");
+        }
+        return result;
+    }
+    private static final class HttpError extends RuntimeException {
+        final int status;
+        HttpError(int status, String message) { super(message); this.status = status; }
     }
 }

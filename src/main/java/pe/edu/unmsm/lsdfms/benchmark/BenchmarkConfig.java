@@ -25,10 +25,12 @@ public final class BenchmarkConfig {
         if (warmup < 0) throw new IllegalArgumentException("warmup no puede ser negativo");
         if (operations.isEmpty()) throw new IllegalArgumentException("Debe indicar al menos una operacion");
         for (int value : threads) {
-            if (value != 1 && value != 2 && value != 4 && value != 8) {
-                throw new IllegalArgumentException("Los hilos permitidos son 1, 2, 4 u 8: " + value);
+            if (value < 1 || value > 256) {
+                throw new IllegalArgumentException("Los hilos permitidos son 1..256: " + value);
             }
         }
+        if (threads.isEmpty() || threads.stream().distinct().count() != threads.size()) throw new IllegalArgumentException("Lista de hilos vacia o duplicada");
+        if (!threads.contains(1)) throw new IllegalArgumentException("Incluya 1 hilo para medir la linea base");
         this.dataFile = dataFile.toAbsolutePath().normalize();
         this.metadataFile = metadataFile.toAbsolutePath().normalize();
         this.csvFile = csvFile.toAbsolutePath().normalize();
